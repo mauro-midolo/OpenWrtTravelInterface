@@ -1540,6 +1540,10 @@ an approved roadmap.
   renders it as `tcp` and `udp` and lets ICMP and ICMPv6 through. A
   pre-existing IPv4 limitation, which now applies to two families instead of
   one.
+- **Link aggregation through a remote server:** using several WANs at once for
+  a single connection, OpenMPTCProuter-style (MPTCP towards a VPS). A proposal
+  with feasibility checks and phases is in
+  [multipath-aggregation-plan.md](multipath-aggregation-plan.md).
 - **Advanced client management:** the list is read-only; it offers no device
   blocking, creation of DHCP reservations or per-client traffic.
 
