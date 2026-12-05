@@ -18,6 +18,28 @@ WAN, and a WAN that drops takes its connections with it. Aggregation instead
 spreads **a single connection** over several WANs, and a WAN that drops loses
 its share without breaking the connection.
 
+## Requirements
+
+These two requirements are fixed; the rest of the plan follows from them.
+
+1. **The server is the original OpenMPTCProuter server**, installed on the VPS
+   with the official script
+   ([openmptcprouter-vps](https://github.com/Ysurac/openmptcprouter-vps)) and
+   **not modified**. The project ships nothing to install on the server, no
+   patches and no fork: it is the router that adapts to what the server
+   speaks. A user who already has an OMR VPS must be able to reuse it as it is.
+2. **The client is optional** and is turned on from the interface, with its
+   configuration. Concretely:
+   - after deployment nothing changes: no package installed, no capture rule,
+     no process running, no change to routing or DNS;
+   - the packages are installed only when the user enables the feature from the
+     UI, with a confirmation that says what will be installed and how much
+     space it takes;
+   - turning it off restores the previous routing exactly; removing it also
+     uninstalls the packages it brought;
+   - the configuration (server, keys, choices) stays saved while the client is
+     off, so turning it back on needs no retyping.
+
 ## Why not flash OpenMPTCProuter
 
 OMR is a complete firmware, a fork of OpenWrt with its own kernel, packages and
@@ -62,6 +84,47 @@ ip mptcp limits show            # needs ip-full, already installed by mwan3-setu
 If the option is missing it **cannot** be fixed with an `apk add`: it would take
 a custom kernel, that is a custom firmware, which contradicts the premise. In
 that case only plan B below remains.
+
+### Compatibility with the original server
+
+Requirement 1 means the router must speak, unchanged, the protocols the OMR
+server offers. The server exposes several services; the client needs only a
+subset, and each one has an equivalent in the upstream OpenWrt feeds. Ports and
+defaults below come from the OMR documentation and are *to verify* against the
+version of `openmptcprouter-vps` in use before writing code.
+
+| Server service | Role | Router side | Upstream OpenWrt | Use |
+|---|---|---|---|---|
+| shadowsocks-rust, MPTCP | TCP proxy (aggregation) | `sslocal` with `mptcp` | `shadowsocks-rust-sslocal` | **Phase 1, default** |
+| xray (VLESS/VMess/Trojan), MPTCP | Alternative TCP proxy | `xray` client | `xray-core` | Phase 3, only if the server was installed with it |
+| OpenVPN | Tunnel for UDP and the rest | `openvpn` client | `openvpn-openssl` | Phase 1, UDP with failover |
+| WireGuard | Tunnel for UDP and the rest | netifd `proto wireguard` | already installed by the project | Phase 1 alternative, if the server version provides it |
+| glorytun (TCP/UDP) | OMR's default tunnel, multipath UDP | `glorytun` | **not in the feeds** | Phase 4 / plan B only |
+| `omr-admin` API | Hands out keys and settings to the client | `uclient-fetch` + `jsonfilter` | already present | Phase 3, automatic configuration |
+
+What this implies:
+
+- **No server changes are needed** for phases 1–3: the user installs the OMR
+  VPS script as documented, picks shadowsocks-rust as proxy (OMR's usual
+  default) and OpenVPN or WireGuard as tunnel, and copies the parameters the
+  script prints into the router's UI.
+- **The server must use upstream MPTCP (v1).** The old OMR kernels with the
+  out-of-tree MPTCP v0 do not interoperate with the v1 of the OpenWrt kernel:
+  a v0 server would see plain TCP and aggregation would silently not happen.
+  The minimum supported server version is set in phase 0 and checked by
+  `agg_test`, which reports "server reachable, but no MPTCP" as a distinct
+  outcome instead of a generic failure.
+- **glorytun is the only gap**: the default OMR tunnel is not packaged for
+  vanilla OpenWrt. It is avoided by choosing OpenVPN/WireGuard on the server,
+  which the official script offers; the price is UDP in failover instead of
+  aggregated until phase 4.
+- **The `omr-admin` API** is an interface of the OMR client, not a public
+  contract, and can change between versions. It is therefore an optional
+  convenience (phase 3): the manual configuration always works and is the
+  reference path.
+- **Server-side features** that assume the official OMR client (port
+  forwarding towards the router, server-side statistics, multiple users) are
+  out of scope for the first version and evaluated one by one.
 
 ### Limits to state in the UI and in the docs
 
@@ -148,12 +211,32 @@ A new section in `/etc/config/travel`, without secrets in other files:
 
 | Type/section | Fields |
 |---|---|
-| `aggregate 'aggregate'` | `enabled`, `server` (host/IP), `port`, `method`, `key`, `udp_mode` (`relay`, `wireguard`, `off`), `wans` (list of WANs to use; empty = all), `block_quic` |
+| `aggregate 'aggregate'` | `enabled` (default `0`), `installed`, `server` (host/IP), `proxy` (`shadowsocks`, later `xray`), `ss_port`, `ss_method`, `ss_key`, `udp_mode` (`openvpn`, `wireguard`, `relay`, `off`), tunnel parameters, `wans` (list of WANs to use; empty = all), `block_quic`, `api_user`/`api_key` (phase 3) |
+
+The section is created empty by `setup.sh` with `enabled=0`, so the client is
+off after every deployment and every update. `installed` records whether the
+packages were added by the feature, so that removal uninstalls only what it
+installed.
 
 Import from the OMR server: the VPS script prints the parameters at the end of
 the installation and saves them in a file on the server. Phase 1 accepts them
-typed or pasted; phase 3 can read them from the `omr-admin` API, after checking
-its stability across OMR versions.
+typed or pasted into the UI form; phase 3 can read them from the `omr-admin`
+API given the server address and its key.
+
+### Lifecycle from the interface
+
+| State | What exists on the router | Action in the UI |
+|---|---|---|
+| Not installed (default) | Only the empty `travel.aggregate` section | "Set up": form with server and keys, then "Install and enable" |
+| Installed, off | Packages and configuration; no process, no rules | Switch on; edit configuration; "Remove" |
+| On | `sslocal` and tunnel running, endpoints, rules, capture | Switch off; live status per WAN |
+| Suspended | As "on" minus the capture (server down, no WAN alive) | Shows the reason; returns to "on" by itself |
+
+Installing needs Internet on at least one WAN, like the other on-demand
+dependencies (`online.sh`). Turning off goes through the same `mptcp_switch
+off` that removes endpoints, rules and capture before stopping the processes,
+so there is no moment in which LAN traffic is captured towards a proxy that is
+no longer there.
 
 ### RPC and ACL
 
@@ -162,6 +245,7 @@ New methods in the `travel` plugin, with English messages and error codes
 
 | Method | Purpose |
 |---|---|
+| `agg_install` / `agg_remove` | Installs or uninstalls the packages on demand, reporting progress and space used |
 | `agg_get` | Configuration (key masked), state of proxy, endpoints and subflows (`ip mptcp endpoint show`, `ss -M`), per-WAN traffic and the `policy` object |
 | `agg_save` | Validates and saves the parameters; empty secret fields mean "unchanged", like `wg_save` |
 | `agg_toggle` | `enabled` on/off through `mptcp_switch` |
@@ -214,7 +298,7 @@ like the others:
 
 | Phase | Content | Outcome |
 |---|---|---|
-| **0 — Checks** | `CONFIG_MPTCP` on the filogic kernel of 25.12; availability of `shadowsocks-rust-sslocal` / `xray-core` / `mptcpd` for the target in the 25.12 feed; throughput of the proxy on the SoC; a manual test with the OMR server on a VPS, two WANs, `ip mptcp` by hand and `sslocal` from the shell. | Go / no-go, with numbers |
+| **0 — Checks** | `CONFIG_MPTCP` on the filogic kernel of 25.12; the current `openmptcprouter-vps` version, its kernel (MPTCP v1), ports, proxy and tunnel choices; availability of `shadowsocks-rust-sslocal` / `xray-core` / `mptcpd` for the target in the 25.12 feed; throughput of the proxy on the SoC; a manual test with the OMR server on a VPS, two WANs, `ip mptcp` by hand and `sslocal` from the shell. | Go / no-go, with numbers |
 | **1 — Backend MVP** | `mptcp.sh`, endpoints, source rules, nft capture, sslocal, UDP over relay with failover, `agg_get`/`agg_save`/`agg_toggle`, the `aggregate` atom in `policy`. Configuration typed by hand. | Aggregated TCP through the CLI and ubus |
 | **2 — Interface** | Aggregation screen, dashboard, i18n, simulator, docs (`architecture.md`, `README.md` and `README-it.md` together). | Usable from the phone |
 | **3 — Integration** | Hotplug and mwan3 tracking driving the endpoints, portals, kill switch, physical switch, profiles, `agg_test`, import from `omr-admin`, DNS through the server. | Behaves well when networks change |
