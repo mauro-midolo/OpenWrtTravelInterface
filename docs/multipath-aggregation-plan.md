@@ -1,8 +1,9 @@
 # Plan: link aggregation through a remote server (OpenMPTCProuter-style)
 
 Status: **proposal, not implemented.** This document is a plan: nothing in it
-describes behaviour present in the repository today. The technical assumptions
-marked *to verify* have not been checked on the reference router.
+describes behaviour present in the repository today. The router-side checks of
+phase 0 were run on 2026-12-05 (see [Phase 0 results](#phase-0-results)); the
+assumptions still marked *to verify* need a test against a real OMR VPS.
 
 ## Goal
 
@@ -73,33 +74,33 @@ must be stated plainly.
 
 Recent OMR versions use the **upstream MPTCP** of Linux (v1, in the kernel since
 5.6), not the old out-of-tree patches. OpenWrt 25.12 uses a 6.x kernel, so the
-code exists; what has to be checked is whether the `mediatek/filogic` build has
-it enabled (`CONFIG_MPTCP`, `CONFIG_MPTCP_IPV6`). *To verify on the router*:
+code exists; the question was whether the `mediatek/filogic` build has it
+enabled (`CONFIG_MPTCP`, `CONFIG_MPTCP_IPV6`).
 
-```sh
-sysctl net.mptcp.enabled        # must exist and be 1
-ip mptcp limits show            # needs ip-full, already installed by mwan3-setup
-```
+**Verified in phase 0: it does.** On OpenWrt 25.12.5 (kernel 6.12.94)
+`net.mptcp.enabled = 1`, both `MPTCP` and `MPTCPv6` are registered as built-in
+protocols, and `ip mptcp limits show` / `ip mptcp endpoint show` work with the
+`ip-full` already installed. Plan B is not needed.
 
-If the option is missing it **cannot** be fixed with an `apk add`: it would take
-a custom kernel, that is a custom firmware, which contradicts the premise. In
-that case only plan B below remains.
+(Had the option been missing, it could not have been fixed with an `apk add`:
+it would take a custom kernel, that is a custom firmware.)
 
 ### Compatibility with the original server
 
 Requirement 1 means the router must speak, unchanged, the protocols the OMR
 server offers. The server exposes several services; the client needs only a
-subset, and each one has an equivalent in the upstream OpenWrt feeds. Ports and
-defaults below come from the OMR documentation and are *to verify* against the
-version of `openmptcprouter-vps` in use before writing code.
+subset. Package availability below was checked in phase 0 on the 25.12.5 feed
+for `aarch64_cortex-a53`; server ports and defaults come from the OMR
+documentation and are still *to verify* against the version of
+`openmptcprouter-vps` in use before writing code.
 
-| Server service | Role | Router side | Upstream OpenWrt | Use |
+| Server service | Role | Router side | Upstream OpenWrt (25.12.5) | Use |
 |---|---|---|---|---|
-| shadowsocks-rust, MPTCP | TCP proxy (aggregation) | `sslocal` with `mptcp` | `shadowsocks-rust-sslocal` | **Phase 1, default** |
-| xray (VLESS/VMess/Trojan), MPTCP | Alternative TCP proxy | `xray` client | `xray-core` | Phase 3, only if the server was installed with it |
-| OpenVPN | Tunnel for UDP and the rest | `openvpn` client | `openvpn-openssl` | Phase 1, UDP with failover |
+| shadowsocks-rust, MPTCP | TCP proxy (aggregation) | `xray-core` (or `sing-box`) as a **shadowsocks client** with MPTCP on the outbound socket | `xray-core` 26.11.9 (28 MiB); `sing-box` 1.13.21 (42 MiB, `-tiny` 29 MiB). **No shadowsocks package exists** (neither rust nor libev) | **Phase 1, default** |
+| xray (VLESS/VMess/Trojan), MPTCP | Alternative TCP proxy | the same `xray-core` client, another outbound | `xray-core` | Phase 3, only if the server was installed with it |
+| OpenVPN | Tunnel for UDP and the rest | `openvpn` client | `openvpn-openssl` 2.7.8 (609 KiB + `libopenssl3`, `kmod-ovpn-backports`, `kmod-tun`) | Phase 1, UDP with failover |
 | WireGuard | Tunnel for UDP and the rest | netifd `proto wireguard` | already installed by the project | Phase 1 alternative, if the server version provides it |
-| glorytun (TCP/UDP) | OMR's default tunnel, multipath UDP | `glorytun` | **not in the feeds** | Phase 4 / plan B only |
+| glorytun (TCP/UDP) | OMR's default tunnel, multipath UDP | `glorytun` | **not in the feeds** (confirmed) | Phase 4 / plan B only |
 | `omr-admin` API | Hands out keys and settings to the client | `uclient-fetch` + `jsonfilter` | already present | Phase 3, automatic configuration |
 
 What this implies:
@@ -138,9 +139,11 @@ What this implies:
   failover. This includes QUIC (HTTP/3), video calls and games. Browsers fall
   back to TCP when QUIC is blocked, so blocking UDP/443 towards the proxy is an
   option to make the web aggregate.
-- **CPU cost**: proxy encryption runs on the router's four cores. The real
-  throughput of shadowsocks-rust with AES-GCM on this SoC is *to measure*;
-  `tools/measure-scan-impact.*` is the model for a measurement script.
+- **CPU cost**: proxy encryption runs on the router's four Cortex-A53 cores at
+  2 GHz, which have the ARMv8 crypto extensions (`aes`, `pmull`), so AES-GCM is
+  the cipher to prefer. The real throughput of the proxy client on this SoC is
+  still *to measure* (phase 0 found no `openssl` on the router to benchmark
+  with); `tools/measure-scan-impact.*` is the model for a measurement script.
 - **The public IP becomes the VPS's**: some sites, streaming services and banks
   treat datacenter IPs differently.
 - **Captive portals** must be logged into before aggregation can start, and
@@ -151,7 +154,7 @@ What this implies:
 ```mermaid
 flowchart LR
     LAN[LAN devices] --> FW["fw4: capture of LAN TCP"]
-    FW --> SS["sslocal (redir, MPTCP)"]
+    FW --> SS["xray-core (redirect inbound, shadowsocks outbound, MPTCP)"]
     SS -->|subflow| W1[wwan_radio0]
     SS -->|subflow| W2[wan_usb]
     SS -->|subflow| W3[wan]
@@ -183,17 +186,30 @@ It reuses the project's existing pieces rather than duplicating them:
    subflow` per WAN that is up and passing mwan3 tracking, plus `ip mptcp
    limits set subflows N add_addr_accepted N`. They are recomputed by a hotplug
    script (`/etc/hotplug.d/iface/50-travel-mptcp`) and by an mwan3 user script
-   when a WAN changes state. `mptcpd` is an alternative to evaluate if it is in
-   the 25.12 feed.
+   when a WAN changes state. The kernel defaults found in phase 0 are
+   `subflows 2 add_addr_accepted 0`, path manager `pm_type 0` (in-kernel) and
+   only the `default` scheduler. `mptcpd` 0.13 is in the 25.12 feed (127 KiB +
+   `ell`) but is not needed: the in-kernel path manager driven by `ip mptcp`
+   covers the plan.
 3. **Source routing**: a subflow bound to the address of `wan_usb` must leave
    from `wan_usb`, whatever the main table says. Rules `from <address> lookup
    <mwan3 table of that interface>` in a priority range of our own, kept away
-   from mwan3 (1000+), from the portal (90) and from the VPN (899–901). Whether
-   netifd's `ip4table` is enough instead is *to verify*.
-4. **Proxy**: `shadowsocks-rust` (`sslocal`, OpenWrt packages feed) in `redir`
-   mode with the `mptcp` option, towards the server port configured by OMR. The
-   alternative is `xray-core`, also in the feed, if the OMR server is set up for
-   it. The package choice follows what the OMR server version in use offers.
+   from mwan3 (1000+), from the portal (90) and from the VPN (899–901). Phase 0
+   found no `from <address>` rules today (only `iif <device> lookup <table>`
+   from mwan3), and each mwan3 table already holds the WAN's default route
+   (table 5 for `wwan_radio0`), so `from <address> lookup <mwan3 table>` is
+   enough; netifd's `ip4table` is not used, because it would move the routes
+   out of `main`, where mwan3 reads them.
+4. **Proxy**: `xray-core` (OpenWrt packages feed), with a `dokodemo-door`
+   inbound that follows the redirect and a **shadowsocks outbound** towards the
+   OMR server's shadowsocks-rust port, with MPTCP on the socket
+   (`streamSettings.sockopt.tcpMptcp`). Phase 0 found that `shadowsocks-rust`
+   and `shadowsocks-libev` are no longer packaged at all (25.12, 24.10 and
+   snapshot), so `sslocal` is not an option. The same binary also covers the
+   VLESS/VMess/Trojan outbounds if the server offers them. `sing-box` (redirect
+   inbound, shadowsocks outbound, `tcp_multi_path`) is the fallback if xray's
+   MPTCP option does not open real subflows; that is *to verify* in the VPS
+   test. Cost: 28 MiB on the overlay, against about 360 MiB free.
 5. **TCP capture**: an fw4 include (`/usr/share/nftables.d/...`) that redirects
    LAN TCP to the proxy port, **excluding**: private and router destinations,
    the VPS address (otherwise the proxy would capture itself), the portal
@@ -211,7 +227,7 @@ A new section in `/etc/config/travel`, without secrets in other files:
 
 | Type/section | Fields |
 |---|---|
-| `aggregate 'aggregate'` | `enabled` (default `0`), `installed`, `server` (host/IP), `proxy` (`shadowsocks`, later `xray`), `ss_port`, `ss_method`, `ss_key`, `udp_mode` (`openvpn`, `wireguard`, `relay`, `off`), tunnel parameters, `wans` (list of WANs to use; empty = all), `block_quic`, `api_user`/`api_key` (phase 3) |
+| `aggregate 'aggregate'` | `enabled` (default `0`), `installed`, `server` (host/IP), `proxy` (the protocol spoken to the server: `shadowsocks`, later `vless`; the client binary is always `xray-core`), `ss_port`, `ss_method`, `ss_key`, `udp_mode` (`openvpn`, `wireguard`, `relay`, `off`), tunnel parameters, `wans` (list of WANs to use; empty = all), `block_quic`, `api_user`/`api_key` (phase 3) |
 
 The section is created empty by `setup.sh` with `enabled=0`, so the client is
 off after every deployment and every update. `installed` records whether the
@@ -229,7 +245,7 @@ API given the server address and its key.
 |---|---|---|
 | Not installed (default) | Only the empty `travel.aggregate` section | "Set up": form with server and keys, then "Install and enable" |
 | Installed, off | Packages and configuration; no process, no rules | Switch on; edit configuration; "Remove" |
-| On | `sslocal` and tunnel running, endpoints, rules, capture | Switch off; live status per WAN |
+| On | `xray` and tunnel running, endpoints, rules, capture | Switch off; live status per WAN |
 | Suspended | As "on" minus the capture (server down, no WAN alive) | Shows the reason; returns to "on" by itself |
 
 Installing needs Internet on at least one WAN, like the other on-demand
@@ -246,7 +262,7 @@ New methods in the `travel` plugin, with English messages and error codes
 | Method | Purpose |
 |---|---|
 | `agg_install` / `agg_remove` | Installs or uninstalls the packages on demand, reporting progress and space used |
-| `agg_get` | Configuration (key masked), state of proxy, endpoints and subflows (`ip mptcp endpoint show`, `ss -M`), per-WAN traffic and the `policy` object |
+| `agg_get` | Configuration (key masked), state of proxy, endpoints and subflows (`ip mptcp endpoint show`, `ss -M`: the `ss` package, 90 KiB, is not installed today and joins the on-demand packages), per-WAN traffic and the `policy` object |
 | `agg_save` | Validates and saves the parameters; empty secret fields mean "unchanged", like `wg_save` |
 | `agg_toggle` | `enabled` on/off through `mptcp_switch` |
 | `agg_test` | Reaches the server from **each** WAN separately and reports per-WAN latency and MPTCP handshake outcome |
@@ -298,8 +314,8 @@ like the others:
 
 | Phase | Content | Outcome |
 |---|---|---|
-| **0 — Checks** | `CONFIG_MPTCP` on the filogic kernel of 25.12; the current `openmptcprouter-vps` version, its kernel (MPTCP v1), ports, proxy and tunnel choices; availability of `shadowsocks-rust-sslocal` / `xray-core` / `mptcpd` for the target in the 25.12 feed; throughput of the proxy on the SoC; a manual test with the OMR server on a VPS, two WANs, `ip mptcp` by hand and `sslocal` from the shell. | Go / no-go, with numbers |
-| **1 — Backend MVP** | `mptcp.sh`, endpoints, source rules, nft capture, sslocal, UDP over relay with failover, `agg_get`/`agg_save`/`agg_toggle`, the `aggregate` atom in `policy`. Configuration typed by hand. | Aggregated TCP through the CLI and ubus |
+| **0 — Checks** | **0a, router side: completed** (2026-12-05, see [Phase 0 results](#phase-0-results)): MPTCP v1 built in, packages located, space and memory measured. Still open (0b, needs a VPS): the `openmptcprouter-vps` version, its kernel (MPTCP v1), ports, proxy and tunnel choices; xray's MPTCP option opening real subflows; throughput of the proxy on the SoC; a manual test with two WANs, `ip mptcp` by hand and `xray` from the shell. | Router side: go. Final go after 0b |
+| **1 — Backend MVP** | `mptcp.sh`, endpoints, source rules, nft capture, xray-core (shadowsocks outbound), UDP over relay with failover, `agg_get`/`agg_save`/`agg_toggle`, the `aggregate` atom in `policy`. Configuration typed by hand. | Aggregated TCP through the CLI and ubus |
 | **2 — Interface** | Aggregation screen, dashboard, i18n, simulator, docs (`architecture.md`, `README.md` and `README-it.md` together). | Usable from the phone |
 | **3 — Integration** | Hotplug and mwan3 tracking driving the endpoints, portals, kill switch, physical switch, profiles, `agg_test`, import from `omr-admin`, DNS through the server. | Behaves well when networks change |
 | **4 — UDP and refinements** | Real UDP aggregation (multipath tunnel), QUIC blocking option, IPv6 through the server (see below), backup subflows for metered links (a phone tether used only when the others fail). | Complete feature |
@@ -313,9 +329,115 @@ ULA stays), and phase 4 evaluates carrying IPv6 through the server. The same
 caution as the IPv6 section of the architecture applies: an IPv6 route that
 leads nowhere fails silently, because IPv4 keeps working.
 
+## Phase status
+
+| Phase | Status |
+|---|---|
+| 0a — router checks | **Completed** on 2026-12-05 |
+| 0b — test with an OMR VPS | Open: needs a VPS with `openmptcprouter-vps` |
+| 1 — Backend MVP | Not started |
+| 2 — Interface | Not started |
+| 3 — Integration | Not started |
+| 4 — UDP and refinements | Not started |
+
+Each phase, once completed, adds its results to this document and is marked
+completed here.
+
+## Phase 0 results
+
+Phase 0a (router side) **completed on 2026-12-05**, on the reference router,
+read-only: nothing was installed or changed, apart from refreshing the `apk`
+package index.
+
+- Router: GL.iNet GL-MT3600BE (`mediatek,mt7987a`), **OpenWrt 25.12.5**
+  r33051-f5dae5ece4, target `mediatek/filogic`, arch `aarch64_cortex-a53`.
+- Kernel: **Linux 6.12.94**.
+- Project version on the router: travel 1.11.0.
+
+### Results of each check
+
+| Check | Output (excerpt) | Result |
+|---|---|---|
+| MPTCP sysctl | `net.mptcp.enabled = 1`; `/proc/sys/net/mptcp/`: `add_addr_timeout=120`, `allow_join_initial_addr_port=1`, `available_schedulers=default`, `checksum_enabled=0`, `pm_type=0`, `scheduler=default`, `stale_loss_cnt=4` | **Pass**: upstream MPTCP v1 present and enabled |
+| Kernel protocols | `/proc/net/protocols` lists `MPTCP` and `MPTCPv6`, module `kernel` | **Pass**: built in, IPv4 and IPv6 |
+| Kernel config | `/proc/config.gz` does not exist (`CONFIG_IKCONFIG` off) | Not readable; the two checks above make it unnecessary |
+| `ip mptcp` | `ip` → `ip-full`, iproute2-6.18.0; `ip mptcp limits show` → `add_addr_accepted 0 subflows 2`; `ip mptcp endpoint show` → empty, exit 0 | **Pass**: the path manager can be driven with no extra package |
+| `ss -M` | `ss: not found`; package `ss` 6.18.0-r2, 90 KiB | Add `ss` to the on-demand packages |
+| `shadowsocks-rust` | `apk search` returns nothing; no `shadowsocks*` on downloads.openwrt.org for 25.12.5 (aarch64 and x86_64), snapshot, or 24.10.5 | **Disproved**: the plan's default client does not exist → `xray-core` instead |
+| `xray-core` | `xray-core-26.11.9-r1`, installed size 28 MiB, depends on `ca-bundle` | Available: new default client |
+| `sing-box` | `sing-box-1.13.21-r1` 42 MiB, `sing-box-tiny-1.13.21-r1` 29 MiB | Available: fallback client |
+| `openvpn-openssl` | `openvpn-openssl-2.7.8-r1`, 609 KiB, depends on `kmod-ovpn-backports`, `kmod-tun`, `libopenssl3`, `liblz4-1`, `liblzo2`, `libcap-ng`, `libnl-genl200` | Available |
+| `mptcpd` | `mptcpd-0.13-r2`, 127 KiB, depends on `ell` | Available, not needed |
+| `glorytun` | `apk search` returns nothing | Not in the feeds, as expected |
+| Overlay space | `/overlay` 406.5M, 41.1M used, **360.7M free** | Enough for xray-core (28 MiB) + OpenVPN |
+| Memory | 498 484 kB total, **264 532 kB available**, no swap | Enough for one proxy process (tens of MB) |
+| CPU | 4 × Cortex-A53 (`0xd03`) at 2 GHz; `Features: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid` | Crypto extensions present: AES-GCM is accelerated |
+| Kernel crypto | `gcm-aes-ce`, `chacha20-neon`, `poly1305-neon`; also the SafeXcel engine (`safexcel-gcm-aes`, `safexcel-chacha20-poly1305`) | Kernel side only; a user-space proxy uses its own (Go) crypto, so the engine does not help the proxy |
+| `openssl speed` | `openssl: not found` | **Not measured**: the throughput moves to 0b |
+| Multi-WAN | mwan3 with `travel_failover` as default policy (`travel_balance` defined); `wwan_radio0` online, `wwan_radio06` offline, `wan`, `wan_usb`, `wwan_radio1` disabled; one table per WAN (table 5 = `wwan_radio0`, default via 192.168.0.1) | One WAN online at test time; the endpoint/source-rule design fits |
+| `ip rule` | `899 lookup main suppress_prefixlength 0`, `900 not fwmark 0x80000/0xff0000 lookup 52`, `901 not fwmark 0x1000000/0x1000000 lookup 53`, `1005 iif phy0.0-sta0 lookup 5`, `2005…3005` mwan3 marks, `5210…5270` Tailscale | No `from <address>` rules exist: priorities for the subflow rules are free |
+| VPN | WireGuard `travel_wg2` up as full tunnel (table 53 `default dev travel_wg2`); Tailscale up (table 52, `advertise_exit=1`); kill switch off | Confirms the planned ⟂ with `wireguard` and the exclusion of `100.64.0.0/10` |
+| `ubus call travel status` | version 1.11.0, memory available 266 408 kB, overlay available 369 380 kB, temp 43.9 °C | — |
+
+Note for testing from the development PC: Tailscale on the PC accepts the
+router's own subnet route `192.168.10.0/24` (metric 0) and sends LAN traffic
+into the tailnet, where it is refused. Use `ssh -b <PC LAN address>` or turn
+off "use subnet routes" on the PC while on the router's LAN.
+
+### Consequences on the plan
+
+1. **MPTCP in the kernel: confirmed.** No custom firmware; plan B is not needed.
+2. **Proxy client: `xray-core` instead of `shadowsocks-rust`.** The server stays
+   unchanged: xray speaks the shadowsocks protocol to the OMR server's
+   shadowsocks-rust, and the same binary covers VLESS/VMess/Trojan. Whether
+   `sockopt.tcpMptcp` really opens MPTCP subflows is documented but unproven;
+   sing-box (`tcp_multi_path`) is the fallback.
+3. **On-demand packages**: `xray-core` (28 MiB), `ss` (90 KiB), and
+   `openvpn-openssl` only if the UDP mode is OpenVPN. About 30 MiB in total,
+   to show in the install confirmation.
+4. **Source routing**: `from <address> lookup <mwan3 table>` rules, not
+   netifd `ip4table`.
+5. **Throughput still unknown**: to measure in 0b, with the real proxy and
+   server, before promising speeds in the UI.
+
+### Still to verify on the server side (phase 0b)
+
+With a VPS (Debian 12 or Ubuntu 24.04) and the official `openmptcprouter-vps`
+script, unmodified:
+
+1. **Script version** installed (tag or commit) and the OMR version it targets;
+   record it as the minimum supported server version.
+2. **Kernel and MPTCP**: `uname -r`, `sysctl net.mptcp.enabled` = 1 (upstream
+   v1, not an out-of-tree v0 kernel), `ip mptcp limits show`, and whether the
+   script sets `add_addr_accepted`/`subflows` high enough for N router WANs.
+3. **Ports and services**: `ss -tulpnM` on the server; for each service
+   (shadowsocks-rust, xray, OpenVPN, WireGuard, glorytun, `omr-admin`) the
+   listening port, TCP/UDP, and whether it listens with MPTCP.
+4. **shadowsocks-rust**: config file path, cipher (`aes-256-gcm`,
+   `chacha20-ietf-poly1305` or `2022-blake3-*`), key format, whether `mptcp` and
+   `fast_open` are on, UDP relay on or off.
+5. **xray**: which inbounds are enabled by default (VLESS, VMess, Trojan,
+   shadowsocks), with or without TLS, and their ports.
+6. **Tunnels**: which UDP tunnel is the default and how OpenVPN or WireGuard is
+   chosen instead; where the client configuration and keys are written.
+7. **Parameters printed** at the end of the installation and the file where
+   they are saved: the exact fields phase 1's form has to accept.
+8. **Firewall** on the VPS: which ports the script opens; whether the
+   provider's firewall needs extra rules.
+9. **`omr-admin` API**: port, authentication, the endpoint that returns the
+   client configuration (phase 3 only).
+10. **End-to-end test from the router**, with two WANs up (e.g. hotel WiFi +
+    USB tether), all temporary and removed afterwards: `ip mptcp endpoint add`
+    per WAN, `from` rules, `xray` from the shell with a shadowsocks outbound and
+    `tcpMptcp`; check subflows on both sides (`ss -M`, `ip mptcp monitor`),
+    a download faster than either WAN alone, a WAN unplugged mid-download
+    without breaking it, and the router CPU at full speed (`top`). If xray does
+    not open subflows, repeat with sing-box.
+
 ## Plan B: without MPTCP in the kernel
 
-If phase 0 finds MPTCP disabled, aggregation is possible only in user space,
+Not needed: phase 0 found MPTCP enabled. Kept for reference. If MPTCP were
+disabled, aggregation is possible only in user space,
 with a **multipath UDP tunnel** that spreads packets over the WANs (glorytun-udp
 is the one OMR uses). It is not in the upstream OpenWrt feeds: it would have to
 be built for `aarch64_cortex-a53` and distributed by the project, which today
